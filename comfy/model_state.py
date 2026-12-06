@@ -238,24 +238,39 @@ class ModelState:
             self.flush()
             self.release()
         previous = None
+        reset_on_device = False
+        dynamic = comfy.memory_management.aimdo_enabled and not comfy.model_management.is_device_cpu(device)
         if patcher is not None:
             previous = patcher.attachments.get("model_state")
             if previous is not None and previous is not self._values:
                 previous.flush(patcher)
             geometry = {k: (v.shape, v.dtype) for k, v in model.state_dict().items()}
-            if geometry != {k: (v.shape, v.dtype) for k, v in patcher.model.state_dict().items()} or device != patcher.load_device:
+            current_tensors = patcher.model.state_dict()
+            compatible = device == patcher.load_device and geometry == {k: (v.shape, v.dtype) for k, v in current_tensors.items()}
+            # A released writable cache that is still on the GPU can be
+            # cleared there if there is no live or pending snapshot to preserve.
+            reset_on_device = (
+                compatible and previous is None and self.tensors == {}
+                and not dynamic and not patcher.is_dynamic()
+                and comfy.model_management.is_device_cuda(device)
+                and getattr(patcher.model, "comfy_writable", False)
+                and not patcher.get_attachment("model_state_saves")
+                and patcher.loaded_size() > 0
+                and all(value.device == device for value in current_tensors.values())
+            )
+            del current_tensors  # Do not retain old storage across unloading.
+            if not compatible:
                 self.flush()
                 self.release()
                 comfy.model_management.unload_model_and_clones(patcher, all_devices=True)
                 patcher = None
         resident = patcher is not None and previous is not None and previous.version == self._values.version
         if patcher is not None:
-            if not resident:
+            if not resident and not reset_on_device:
                 patcher.unpatch_model(patcher.offload_device)
             model = patcher.model
         self._values.version = next(_STATE_VERSIONS)
-        if not resident:
-            dynamic = comfy.memory_management.aimdo_enabled and not comfy.model_management.is_device_cpu(device)
+        if not resident and not reset_on_device:
             if dynamic:
                 tensors, _ = comfy.utils.create_safetensors(model.state_dict())
                 for name, value in self.tensors.items():
@@ -281,6 +296,9 @@ class ModelState:
         if owner is not None:
             attached[1] = patcher
         comfy.model_management.load_models_gpu([patcher], force_full_load=not patcher.is_dynamic())
+        if reset_on_device:
+            for value in model.state_dict().values():
+                value.zero_()
         if patcher.is_dynamic():
             patcher.set_in_use_by_current_prompt(True)
         self._values.tensors = None
